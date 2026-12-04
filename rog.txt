@@ -1,4 +1,4 @@
-# Render laptop, one-time setup. Safe to run twice. Takes about 5 minutes.
+# Render laptop, one-time setup (v3). Safe to run twice. Takes about 5 minutes.
 # In a Quick Assist session: right-click Start > Terminal (Admin), then type the one line
 #   irm <short link to this file> | iex
 # or, with the file on disk: powershell -ExecutionPolicy Bypass -File "<path to this file>"
@@ -38,6 +38,26 @@ powercfg /setactive SCHEME_CURRENT
 winget install -e --id Tailscale.Tailscale --accept-source-agreements --accept-package-agreements
 $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
 if ((& $ts status --json | ConvertFrom-Json).BackendState -ne 'Running') { & $ts up --unattended --reset }
+
+# 4. Stay reachable (v3, 12-04: SSH went dark while Tailscale still answered)
+# port-22 rules apply on every network profile (a restart can flip the network to Public)
+Get-NetFirewallPortFilter -Protocol TCP | Where-Object LocalPort -eq 22 | Get-NetFirewallRule | Where-Object Direction -eq Inbound | Set-NetFirewallRule -Profile Any -Enabled True
+# sshd restarts itself if it crashes, and a SYSTEM task starts it at boot and every 5 minutes if it is stopped
+sc.exe failure sshd reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+$act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -WindowStyle Hidden -Command "if ((Get-Service sshd).Status -ne ''Running'') { Start-Service sshd }"'
+$trg = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)))
+Register-ScheduledTask -TaskName 'Keep SSH running' -Action $act -Trigger $trg -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+# Windows Update still installs, but does not restart on its own while someone is signed in, and active hours cover 06:00-24:00
+$au = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+if (-not (Test-Path $au)) { New-Item $au -Force | Out-Null }
+New-ItemProperty $au -Name NoAutoRebootWithLoggedOnUsers -Value 1 -PropertyType DWord -Force | Out-Null
+$ux = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
+New-ItemProperty $ux -Name ActiveHoursStart -Value 6 -PropertyType DWord -Force | Out-Null
+New-ItemProperty $ux -Name ActiveHoursEnd -Value 0 -PropertyType DWord -Force | Out-Null
+# network adapters are never switched off to save power; the disk never sleeps on the charger
+Get-NetAdapter -Physical | ForEach-Object { Disable-NetAdapterPowerManagement -Name $_.Name -NoRestart -ErrorAction SilentlyContinue }
+powercfg /change disk-timeout-ac 0
+Restart-Service sshd
 
 Write-Host ""
 Write-Host "Done. user=$env:USERNAME computer=$env:COMPUTERNAME tailscale=$(& $ts ip -4)"
